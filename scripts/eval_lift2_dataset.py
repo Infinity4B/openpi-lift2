@@ -1,13 +1,18 @@
-"""Evaluate a trained LIFT2 policy on its LeRobot training dataset.
+"""Evaluate LIFT2 policies on a fixed, balanced sample of a LeRobot dataset.
 
-This evaluator uses the same dataset and model transforms as training, compares the
-sampled 30-step action chunks against the dataset actions, ignores episode-end
-padding, and measures synchronized JAX model latency.
+By default, 100 frame-level action chunks are sampled without replacement from each
+task. Use ``--sample-manifest`` to reuse exactly the same dataset indices across
+models. Reports contain only global chunk MAE, first-action MAE, and six grouped
+chunk MAEs. Raw/denormalized action units are always reported; normalized model
+units are additionally reported when action normalization is configured.
 
 Example:
     CUDA_VISIBLE_DEVICES=0 uv run scripts/eval_lift2_dataset.py \
         --checkpoint checkpoints/pi05_lift2_df_image/lift2_df_image_full/99999 \
-        --max-samples 1024
+        --samples-per-task 100 \\
+        --sample-manifest logs/lift2_eval_samples.json \\
+        --latency-warmup 3 \\
+        --latency-repeats 20
 """
 
 from __future__ import annotations
@@ -15,6 +20,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping
 import dataclasses
+import hashlib
 import json
 import logging
 import pathlib
@@ -33,22 +39,7 @@ import openpi.training.config as _config
 import openpi.training.data_loader as _data_loader
 import openpi.transforms as _transforms
 
-ACTION_LABELS = (
-    "L_dx",
-    "L_dy",
-    "L_dz",
-    "L_droll",
-    "L_dpitch",
-    "L_dyaw",
-    "L_gripper",
-    "R_dx",
-    "R_dy",
-    "R_dz",
-    "R_droll",
-    "R_dpitch",
-    "R_dyaw",
-    "R_gripper",
-)
+ACTION_DIM = 14
 GROUPS = {
     "Left XYZ": slice(0, 3),
     "Left RPY": slice(3, 6),
@@ -60,16 +51,15 @@ GROUPS = {
 
 
 class EvalDataset(torch.utils.data.Dataset):
-    """Apply the training input transforms while retaining the padding mask."""
+    """Apply training transforms while retaining the action padding mask."""
 
     def __init__(self, dataset: _data_loader.Dataset, data_config: _config.DataConfig):
         self._dataset = dataset
-        norm_stats = data_config.norm_stats
         self._transform = _transforms.compose(
             [
                 *data_config.repack_transforms.inputs,
                 *data_config.data_transforms.inputs,
-                _transforms.Normalize(norm_stats, use_quantiles=data_config.use_quantile_norm),
+                _transforms.Normalize(data_config.norm_stats, use_quantiles=data_config.use_quantile_norm),
                 *data_config.model_transforms.inputs,
             ]
         )
@@ -80,25 +70,22 @@ class EvalDataset(torch.utils.data.Dataset):
     def __getitem__(self, index: int) -> dict[str, Any]:
         sample = self._dataset[index]
         action_is_pad = np.asarray(sample.pop("action_is_pad"), dtype=bool)
-        episode_index = int(np.asarray(sample["episode_index"]).item())
-        task_index = int(np.asarray(sample["task_index"]).item())
         transformed = self._transform(sample)
         return {
             "model": transformed,
             "action_is_pad": action_is_pad,
-            "episode_index": episode_index,
-            "task_index": task_index,
+            "episode_index": int(np.asarray(sample["episode_index"]).item()),
+            "task_index": int(np.asarray(sample["task_index"]).item()),
         }
 
 
 def collate_eval(items: list[dict[str, Any]]) -> tuple[dict[str, Any], np.ndarray, np.ndarray, np.ndarray]:
     models = [item["model"] for item in items]
-    model_batch = jax.tree.map(
-        lambda *values: np.stack([np.asarray(value) for value in values], axis=0),
-        *models,
-    )
     return (
-        model_batch,
+        jax.tree.map(
+            lambda *values: np.stack([np.asarray(value) for value in values], axis=0),
+            *models,
+        ),
         np.stack([item["action_is_pad"] for item in items], axis=0),
         np.asarray([item["episode_index"] for item in items], dtype=np.int64),
         np.asarray([item["task_index"] for item in items], dtype=np.int64),
@@ -106,45 +93,54 @@ def collate_eval(items: list[dict[str, Any]]) -> tuple[dict[str, Any], np.ndarra
 
 
 @dataclasses.dataclass
-class ErrorAccumulator:
-    sum_abs: np.ndarray = dataclasses.field(default_factory=lambda: np.zeros(14, dtype=np.float64))
-    sum_sq: np.ndarray = dataclasses.field(default_factory=lambda: np.zeros(14, dtype=np.float64))
-    max_abs: np.ndarray = dataclasses.field(default_factory=lambda: np.zeros(14, dtype=np.float64))
-    count: int = 0
+class MaeAccumulator:
+    """Accumulate pooled MAE with one shared valid-action mask."""
+
+    sum_abs: float = 0.0
+    valid_elements: int = 0
+    valid_action_steps: int = 0
+    group_sum_abs: dict[str, float] = dataclasses.field(default_factory=lambda: dict.fromkeys(GROUPS, 0.0))
+    group_valid_elements: dict[str, int] = dataclasses.field(default_factory=lambda: dict.fromkeys(GROUPS, 0))
 
     def update(self, error: np.ndarray, valid: np.ndarray) -> None:
-        flat_error = error.reshape(-1, 14)
-        flat_valid = valid.reshape(-1)
-        if not np.any(flat_valid):
-            return
-        selected = flat_error[flat_valid]
-        abs_error = np.abs(selected)
-        self.sum_abs += abs_error.sum(axis=0)
-        self.sum_sq += np.square(selected).sum(axis=0)
-        self.max_abs = np.maximum(self.max_abs, abs_error.max(axis=0))
-        self.count += int(selected.shape[0])
+        error = np.asarray(error, dtype=np.float64)
+        valid = np.asarray(valid, dtype=bool)
+        if error.shape[:-1] != valid.shape or error.shape[-1] < ACTION_DIM:
+            raise ValueError(f"Incompatible error/mask shapes: {error.shape} and {valid.shape}")
 
-    def to_dict(self) -> dict[str, Any]:
-        if self.count == 0:
-            return {"count": 0}
-        mae = self.sum_abs / self.count
-        rmse = np.sqrt(self.sum_sq / self.count)
-        return {
-            "count": self.count,
-            "mae": {label: float(value) for label, value in zip(ACTION_LABELS, mae, strict=True)},
-            "rmse": {label: float(value) for label, value in zip(ACTION_LABELS, rmse, strict=True)},
-            "max_abs": {label: float(value) for label, value in zip(ACTION_LABELS, self.max_abs, strict=True)},
-            "groups_mae": {
-                name: float(mae[indices].mean()) for name, indices in GROUPS.items()
-            },
-            "overall_mae": float(mae.mean()),
-            "overall_rmse": float(rmse.mean()),
-        }
+        selected = np.abs(error[..., :ACTION_DIM])[valid]
+        if selected.size == 0:
+            return
+        self.sum_abs += float(selected.sum())
+        self.valid_elements += int(selected.size)
+        self.valid_action_steps += int(valid.sum())
+        for name, indices in GROUPS.items():
+            values = selected[:, indices]
+            self.group_sum_abs[name] += float(values.sum())
+            self.group_valid_elements[name] += int(values.size)
+
+    def global_mae(self) -> float:
+        if self.valid_elements == 0:
+            raise ValueError("No valid action elements were accumulated")
+        return self.sum_abs / self.valid_elements
+
+    def grouped_mae(self) -> dict[str, float]:
+        return {name: self.group_sum_abs[name] / self.group_valid_elements[name] for name in GROUPS}
+
+
+def _metrics_summary(full_chunk: MaeAccumulator, first_action: MaeAccumulator) -> dict[str, Any]:
+    return {
+        "aggregation": "pooled mean over valid elements (sum(abs(error)) / valid element count)",
+        "global_mae": full_chunk.global_mae(),
+        "first_action_mae": first_action.global_mae(),
+        "grouped_mae": full_chunk.grouped_mae(),
+        "valid_action_steps": full_chunk.valid_action_steps,
+        "first_actions": first_action.valid_action_steps,
+    }
 
 
 def _make_observation(model_batch: Mapping[str, Any]) -> _model.Observation:
-    observation_dict = {key: value for key, value in model_batch.items() if key != "actions"}
-    observation = _model.Observation.from_dict(observation_dict)
+    observation = _model.Observation.from_dict({key: value for key, value in model_batch.items() if key != "actions"})
     return jax.tree.map(jnp.asarray, observation)
 
 
@@ -152,39 +148,122 @@ def _slice_batch(model_batch: Mapping[str, Any], count: int) -> dict[str, Any]:
     return jax.tree.map(lambda value: np.asarray(value)[:count], model_batch)
 
 
-def _unnormalize_quantile(actions: np.ndarray, norm_stats: Mapping[str, _transforms.NormStats]) -> np.ndarray:
+def _denormalize_actions(
+    actions: np.ndarray,
+    norm_stats: Mapping[str, _transforms.NormStats] | None,
+    *,
+    use_quantiles: bool,
+) -> np.ndarray:
+    actions = np.asarray(actions)[..., :ACTION_DIM]
+    if norm_stats is None or "actions" not in norm_stats:
+        return actions
+
     stats = norm_stats["actions"]
-    if stats.q01 is None or stats.q99 is None:
-        raise ValueError("Expected q01/q99 action statistics for PI05 quantile normalization")
-    q01 = np.asarray(stats.q01, dtype=np.float32)[:14]
-    q99 = np.asarray(stats.q99, dtype=np.float32)[:14]
-    return (actions[..., :14] + 1.0) / 2.0 * (q99 - q01 + 1e-6) + q01
+    if use_quantiles:
+        if stats.q01 is None or stats.q99 is None:
+            raise ValueError("Action quantile normalization requires q01 and q99 statistics")
+        q01 = np.asarray(stats.q01)[..., :ACTION_DIM]
+        q99 = np.asarray(stats.q99)[..., :ACTION_DIM]
+        return (actions + 1.0) / 2.0 * (q99 - q01 + 1e-6) + q01
+
+    mean = np.asarray(stats.mean)[..., :ACTION_DIM]
+    std = np.asarray(stats.std)[..., :ACTION_DIM]
+    return actions * (std + 1e-6) + mean
 
 
-def _summary(accumulator: ErrorAccumulator) -> dict[str, Any]:
-    result = accumulator.to_dict()
-    if result["count"] == 0:
-        return result
-    rmse_values = np.asarray([result["rmse"][label] for label in ACTION_LABELS])
-    result["groups_rmse"] = {
-        name: float(rmse_values[indices].mean()) for name, indices in GROUPS.items()
-    }
-    return result
+def _unwrap_lerobot_dataset(dataset: Any) -> Any:
+    """Unwrap local transform wrappers to reach the LeRobot dataset metadata."""
+    while not hasattr(dataset, "hf_dataset") and hasattr(dataset, "_dataset"):
+        dataset = dataset._dataset  # noqa: SLF001
+    if not hasattr(dataset, "hf_dataset") or not hasattr(dataset, "meta"):
+        raise TypeError("Per-task sampling requires a map-style LeRobot dataset")
+    return dataset
 
 
-def _timing_summary(times: list[float], sample_count: int) -> dict[str, float | int]:
-    if not times:
-        return {"timed_batches": 0, "sample_count": sample_count}
-    values = np.asarray(times, dtype=np.float64) * 1000.0
-    return {
-        "timed_batches": len(times),
-        "sample_count": sample_count,
-        "average_batch_ms": float(values.mean()),
-        "median_batch_ms": float(np.median(values)),
-        "p95_batch_ms": float(np.percentile(values, 95)),
-        "average_ms_per_sample": float(values.mean() / sample_count),
-        "samples_per_second": float(sample_count / (values.sum() / 1000.0)),
-    }
+def _dataset_task_metadata(raw_dataset: _data_loader.Dataset) -> tuple[np.ndarray, dict[int, str]]:
+    lerobot_dataset = _unwrap_lerobot_dataset(raw_dataset)
+    task_indices = np.asarray(lerobot_dataset.hf_dataset["task_index"], dtype=np.int64)
+    task_names = {int(index): str(name) for index, name in lerobot_dataset.meta.tasks.items()}
+    if task_indices.ndim != 1 or len(task_indices) != len(raw_dataset):
+        raise ValueError(
+            f"Expected one task_index per dataset sample, got {task_indices.shape} for {len(raw_dataset)} samples"
+        )
+    return task_indices, task_names
+
+
+def _sample_indices_per_task(task_indices: np.ndarray, samples_per_task: int, seed: int) -> dict[int, list[int]]:
+    rng = np.random.default_rng(seed)
+    selected = {}
+    for task_index in np.unique(task_indices):
+        candidates = np.flatnonzero(task_indices == task_index)
+        if len(candidates) < samples_per_task:
+            raise ValueError(
+                f"Task {int(task_index)} has {len(candidates)} samples, fewer than --samples-per-task={samples_per_task}"
+            )
+        indices = rng.choice(candidates, size=samples_per_task, replace=False)
+        selected[int(task_index)] = sorted(int(index) for index in indices)
+    return selected
+
+
+def _selection_checksum(indices_by_task: Mapping[int, list[int]]) -> str:
+    flat_indices = [index for task_index in sorted(indices_by_task) for index in indices_by_task[task_index]]
+    payload = json.dumps(flat_indices, separators=(",", ":")).encode()
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _load_or_create_sample_manifest(
+    path: pathlib.Path | None,
+    *,
+    dataset: str,
+    dataset_size: int,
+    task_indices: np.ndarray,
+    task_names: Mapping[int, str],
+    samples_per_task: int,
+    seed: int,
+) -> tuple[dict[int, list[int]], dict[str, Any]]:
+    if path is not None and path.exists():
+        manifest = json.loads(path.read_text())
+        if manifest.get("dataset") != dataset or manifest.get("dataset_size") != dataset_size:
+            raise ValueError(f"Sample manifest {path} does not match dataset {dataset!r} with size {dataset_size}")
+        if manifest.get("samples_per_task") != samples_per_task:
+            raise ValueError(
+                f"Sample manifest uses samples_per_task={manifest.get('samples_per_task')}, expected {samples_per_task}"
+            )
+        indices_by_task = {
+            int(task_index): [int(index) for index in indices]
+            for task_index, indices in manifest["indices_by_task"].items()
+        }
+    else:
+        indices_by_task = _sample_indices_per_task(task_indices, samples_per_task, seed)
+        manifest = {
+            "dataset": dataset,
+            "dataset_size": dataset_size,
+            "samples_per_task": samples_per_task,
+            "seed": seed,
+            "task_names": {str(index): task_names.get(index, f"task_{index}") for index in sorted(indices_by_task)},
+            "indices_by_task": {str(index): indices_by_task[index] for index in sorted(indices_by_task)},
+        }
+
+    expected_tasks = {int(index) for index in np.unique(task_indices)}
+    if set(indices_by_task) != expected_tasks:
+        raise ValueError(
+            f"Sample manifest tasks {sorted(indices_by_task)} do not match dataset tasks {sorted(expected_tasks)}"
+        )
+    for task_index, indices in indices_by_task.items():
+        if len(indices) != samples_per_task or len(set(indices)) != samples_per_task:
+            raise ValueError(f"Task {task_index} must contain {samples_per_task} unique sample indices")
+        invalid = [
+            index for index in indices if index < 0 or index >= dataset_size or task_indices[index] != task_index
+        ]
+        if invalid:
+            raise ValueError(f"Sample manifest has invalid indices for task {task_index}: {invalid[:5]}")
+
+    manifest["selection_sha256"] = _selection_checksum(indices_by_task)
+    if path is not None and not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+        logging.info("Saved sample manifest to %s", path)
+    return indices_by_task, manifest
 
 
 def _parse_args() -> argparse.Namespace:
@@ -195,47 +274,146 @@ def _parse_args() -> argparse.Namespace:
         default="checkpoints/pi05_lift2_df_image/lift2_df_image_full/99999",
     )
     parser.add_argument("--dataset", default="lerobot_lift2_df_image")
+    parser.add_argument("--samples-per-task", type=int, default=100)
+    parser.add_argument(
+        "--sample-manifest",
+        type=pathlib.Path,
+        default=None,
+        help="Optional JSON path used to save/reuse the exact per-task sample indices",
+    )
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--num-workers", type=int, default=8)
-    parser.add_argument("--warmup-batches", type=int, default=2)
-    parser.add_argument("--speed-repeats", type=int, default=20)
     parser.add_argument("--num-steps", type=int, default=10)
-    parser.add_argument("--max-samples", type=int, default=0, help="0 evaluates the full dataset")
-    parser.add_argument(
-        "--start-sample",
-        type=int,
-        default=0,
-        help="Global dataset sample index at which to start evaluation",
-    )
+    parser.add_argument("--latency-warmup", type=int, default=3)
+    parser.add_argument("--latency-repeats", type=int, default=20)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--output", type=pathlib.Path, default=None)
     return parser.parse_args()
 
 
+def _prepare_model_observation(policy: Any, model_batch: Mapping[str, Any]) -> Any:
+    inputs = {key: value for key, value in model_batch.items() if key != "actions"}
+    if policy._is_pytorch_model:  # noqa: SLF001
+        device = policy._pytorch_device  # noqa: SLF001
+        torch_inputs = jax.tree.map(lambda value: torch.from_numpy(np.asarray(value)).to(device), inputs)
+        return _model.Observation.from_dict(torch_inputs)
+    return _make_observation(model_batch)
+
+
+def _run_model_sampler(policy: Any, rng: jax.Array, observation: Any, *, num_steps: int) -> Any:
+    if policy._is_pytorch_model:  # noqa: SLF001
+        device = policy._pytorch_device  # noqa: SLF001
+        prediction = policy._sample_actions(device, observation, num_steps=num_steps)  # noqa: SLF001
+        if str(device).startswith("cuda") and torch.cuda.is_available():
+            torch.cuda.synchronize(device)
+        return prediction
+
+    prediction = policy._sample_actions(rng, observation, num_steps=num_steps)  # noqa: SLF001
+    return jax.block_until_ready(prediction)
+
+
+def _sample_actions(
+    policy: Any,
+    rng: jax.Array,
+    model_batch: Mapping[str, Any],
+    *,
+    num_steps: int,
+) -> np.ndarray:
+    """Run the policy's model-space sampler for either a JAX or PyTorch checkpoint."""
+    observation = _prepare_model_observation(policy, model_batch)
+    prediction = _run_model_sampler(policy, rng, observation, num_steps=num_steps)
+    if policy._is_pytorch_model:  # noqa: SLF001
+        return np.asarray(prediction.detach().cpu())
+    return np.asarray(prediction)
+
+
+def _latency_summary(
+    latency_ms: list[float],
+    *,
+    warmup_runs: int,
+    batch_size: int,
+    num_steps: int,
+    device: str,
+) -> dict[str, Any]:
+    if not latency_ms:
+        raise ValueError("No latency measurements were collected")
+    values = np.asarray(latency_ms, dtype=np.float64)
+    return {
+        "scope": "model sampler only; model inputs prepared once; device synchronization included",
+        "device": device,
+        "batch_size": batch_size,
+        "diffusion_steps": num_steps,
+        "warmup_runs": warmup_runs,
+        "timed_runs": len(values),
+        "unit": "ms",
+        "mean_ms": float(values.mean()),
+        "median_ms": float(np.median(values)),
+        "p95_ms": float(np.percentile(values, 95)),
+        "min_ms": float(values.min()),
+        "max_ms": float(values.max()),
+        "std_ms": float(values.std()),
+        "samples_per_second": float(batch_size * 1000.0 / values.mean()),
+    }
+
+
+def _measure_inference_latency(
+    policy: Any,
+    model_batch: Mapping[str, Any],
+    rng: jax.Array,
+    *,
+    warmup_runs: int,
+    timed_runs: int,
+    num_steps: int,
+) -> dict[str, Any]:
+    observation = _prepare_model_observation(policy, _slice_batch(model_batch, 1))
+    for _ in range(warmup_runs):
+        rng, call_rng = jax.random.split(rng)
+        _run_model_sampler(policy, call_rng, observation, num_steps=num_steps)
+
+    latency_ms = []
+    for _ in range(timed_runs):
+        rng, call_rng = jax.random.split(rng)
+        start = time.perf_counter()
+        _run_model_sampler(policy, call_rng, observation, num_steps=num_steps)
+        latency_ms.append((time.perf_counter() - start) * 1000.0)
+
+    device = (
+        str(policy._pytorch_device)  # noqa: SLF001
+        if policy._is_pytorch_model  # noqa: SLF001
+        else f"jax/{jax.default_backend()}"
+    )
+    return _latency_summary(
+        latency_ms,
+        warmup_runs=warmup_runs,
+        batch_size=1,
+        num_steps=num_steps,
+        device=device,
+    )
+
+
 def main() -> None:
     args = _parse_args()
     logging.basicConfig(level=logging.INFO, force=True)
-    checkpoint = pathlib.Path(args.checkpoint).resolve()
-
+    if args.samples_per_task < 1:
+        raise ValueError("--samples-per-task must be positive")
     if args.batch_size < 1:
         raise ValueError("--batch-size must be positive")
     if args.num_workers < 0:
         raise ValueError("--num-workers must be non-negative")
     if args.num_steps < 1:
         raise ValueError("--num-steps must be positive")
-    if args.start_sample < 0:
-        raise ValueError("--start-sample must be non-negative")
+    if args.latency_warmup < 0:
+        raise ValueError("--latency-warmup must be non-negative")
+    if args.latency_repeats < 1:
+        raise ValueError("--latency-repeats must be positive")
 
-    if args.speed_repeats < 1:
-        raise ValueError("--speed-repeats must be positive")
+    checkpoint = pathlib.Path(args.checkpoint).resolve()
     base_config = _config.get_config(args.config)
     config = dataclasses.replace(base_config, batch_size=args.batch_size, num_workers=args.num_workers)
     data_config = config.data.create(config.assets_dirs, config.model)
     if data_config.asset_id is None:
         raise ValueError("The data config must define an asset id")
     norm_stats = _checkpoints.load_norm_stats(str(checkpoint / "assets"), data_config.asset_id)
-    if norm_stats is None:
-        raise ValueError(f"No normalization statistics found in {checkpoint / 'assets' / data_config.asset_id}")
     data_config = dataclasses.replace(data_config, norm_stats=norm_stats)
 
     logging.info("Loading policy from %s", checkpoint)
@@ -249,18 +427,20 @@ def main() -> None:
     logging.info("Creating dataset %s", args.dataset)
     dataset_config = dataclasses.replace(data_config, repo_id=args.dataset)
     raw_dataset = _data_loader.create_torch_dataset(dataset_config, config.model.action_horizon, config.model)
-    eval_dataset = EvalDataset(raw_dataset, dataset_config)
-    total_dataset_samples = len(eval_dataset)
-    if args.start_sample >= total_dataset_samples:
-        raise ValueError(
-            f"--start-sample ({args.start_sample}) must be less than dataset size ({total_dataset_samples})"
-        )
-    end_sample = total_dataset_samples if args.max_samples <= 0 else min(
-        args.start_sample + args.max_samples, total_dataset_samples
+    task_indices, task_names = _dataset_task_metadata(raw_dataset)
+    indices_by_task, manifest = _load_or_create_sample_manifest(
+        args.sample_manifest,
+        dataset=args.dataset,
+        dataset_size=len(raw_dataset),
+        task_indices=task_indices,
+        task_names=task_names,
+        samples_per_task=args.samples_per_task,
+        seed=args.seed,
     )
-    selected_dataset = torch.utils.data.Subset(eval_dataset, range(args.start_sample, end_sample))
+    selected_indices = [index for task_index in sorted(indices_by_task) for index in indices_by_task[task_index]]
+    eval_dataset = EvalDataset(raw_dataset, dataset_config)
     loader = torch.utils.data.DataLoader(
-        selected_dataset,
+        torch.utils.data.Subset(eval_dataset, selected_indices),
         batch_size=args.batch_size,
         shuffle=False,
         num_workers=args.num_workers,
@@ -270,158 +450,135 @@ def main() -> None:
         drop_last=False,
     )
 
-    requested_samples = len(selected_dataset)
     logging.info(
-        "Evaluating samples [%d, %d) (%d/%d) with batch size %d, action horizon %d, diffusion steps %d",
-        args.start_sample,
-        end_sample,
-        requested_samples,
-        total_dataset_samples,
-        args.batch_size,
+        "Evaluating %d tasks x %d samples = %d chunks; horizon=%d, batch=%d",
+        len(indices_by_task),
+        args.samples_per_task,
+        len(selected_indices),
         config.model.action_horizon,
-        args.num_steps,
+        args.batch_size,
     )
 
+    latency_model_batch = None
+    raw_full = MaeAccumulator()
+    raw_first = MaeAccumulator()
+    normalized_full = MaeAccumulator()
+    normalized_first = MaeAccumulator()
+    raw_by_task = {task_index: (MaeAccumulator(), MaeAccumulator()) for task_index in indices_by_task}
+    normalized_by_task = {task_index: (MaeAccumulator(), MaeAccumulator()) for task_index in indices_by_task}
+    has_action_normalization = norm_stats is not None and "actions" in norm_stats
     rng = jax.random.key(args.seed)
-    overall = ErrorAccumulator()
-    overall_normalized = ErrorAccumulator()
-    first_step = ErrorAccumulator()
-    first_step_normalized = ErrorAccumulator()
-    by_task: dict[int, ErrorAccumulator] = {}
-    by_task_normalized: dict[int, ErrorAccumulator] = {}
-    timing: list[float] = []
-    timed_samples = 0
-    first_observation: _model.Observation | None = None
     processed_samples = 0
 
-    for batch_index, (raw_model_batch, raw_action_is_pad, _episode_indices, raw_task_indices) in enumerate(loader):
-        remaining = requested_samples - processed_samples
-        if remaining <= 0:
-            break
-        take = min(remaining, raw_model_batch["actions"].shape[0])
-        model_batch = _slice_batch(raw_model_batch, take)
-        action_is_pad = raw_action_is_pad[:take]
-        task_indices = raw_task_indices[:take]
-        observation = _make_observation(model_batch)
-        if first_observation is None:
-            first_observation = jax.tree.map(lambda x: x[:1], observation)
-
+    for model_batch, action_is_pad, _episode_indices, batch_task_indices in loader:
+        if latency_model_batch is None:
+            latency_model_batch = model_batch
         rng, sample_rng = jax.random.split(rng)
-        start_time = time.perf_counter()
-        predictions = policy._sample_actions(  # noqa: SLF001
+        predictions_normalized = _sample_actions(
+            policy,
             sample_rng,
-            observation,
+            model_batch,
             num_steps=args.num_steps,
-        )
-        predictions = jax.block_until_ready(predictions)
-        elapsed = time.perf_counter() - start_time
-        predictions = np.asarray(predictions)[..., :14]
-
-        targets_normalized = np.asarray(model_batch["actions"])[..., :14]
-        valid = ~action_is_pad
-        normalized_error = predictions - targets_normalized
-        predictions_raw = _unnormalize_quantile(predictions, norm_stats)
-        targets_raw = _unnormalize_quantile(targets_normalized, norm_stats)
-        error = predictions_raw - targets_raw
-
-        overall.update(error, valid)
-        overall_normalized.update(normalized_error, valid)
-        first_step.update(error[:, 0], valid[:, 0])
-        first_step_normalized.update(normalized_error[:, 0], valid[:, 0])
-        for task_index in np.unique(task_indices):
-            task_mask = task_indices == task_index
-            task_acc = by_task.setdefault(int(task_index), ErrorAccumulator())
-            task_acc.update(error[task_mask], valid[task_mask])
-            task_acc_normalized = by_task_normalized.setdefault(int(task_index), ErrorAccumulator())
-            task_acc_normalized.update(normalized_error[task_mask], valid[task_mask])
-
-        if batch_index >= args.warmup_batches:
-            timing.append(elapsed)
-            timed_samples += take
-        processed_samples += take
-        if batch_index % 20 == 0 or processed_samples == requested_samples:
-            logging.info(
-                "progress: %d/%d samples, last batch %.2f ms, overall raw MAE %.6f",
-                processed_samples,
-                requested_samples,
-                elapsed * 1000.0,
-                overall.to_dict().get("overall_mae", float("nan")),
+        )[..., :ACTION_DIM]
+        targets_normalized = np.asarray(model_batch["actions"])[..., :ACTION_DIM]
+        valid = ~np.asarray(action_is_pad, dtype=bool)
+        if predictions_normalized.shape != targets_normalized.shape:
+            raise ValueError(
+                f"Prediction and target chunk shapes differ: {predictions_normalized.shape} vs {targets_normalized.shape}"
             )
+        if valid.shape != targets_normalized.shape[:-1]:
+            raise ValueError(f"Padding mask shape {valid.shape} does not match chunks {targets_normalized.shape}")
 
-    if processed_samples == 0 or first_observation is None:
-        raise RuntimeError("No samples were evaluated")
+        predictions_raw = _denormalize_actions(
+            predictions_normalized,
+            norm_stats,
+            use_quantiles=dataset_config.use_quantile_norm,
+        )
+        targets_raw = _denormalize_actions(
+            targets_normalized,
+            norm_stats,
+            use_quantiles=dataset_config.use_quantile_norm,
+        )
+        raw_error = predictions_raw - targets_raw
+        normalized_error = predictions_normalized - targets_normalized
 
-    online_times: list[float] = []
-    rng, online_rng = jax.random.split(rng)
-    warmup_prediction = policy._sample_actions(  # noqa: SLF001
-        online_rng,
-        first_observation,
+        raw_full.update(raw_error, valid)
+        raw_first.update(raw_error[:, 0], valid[:, 0])
+        if has_action_normalization:
+            normalized_full.update(normalized_error, valid)
+            normalized_first.update(normalized_error[:, 0], valid[:, 0])
+
+        for task_index in np.unique(batch_task_indices):
+            task_mask = batch_task_indices == task_index
+            task_raw_full, task_raw_first = raw_by_task[int(task_index)]
+            task_raw_full.update(raw_error[task_mask], valid[task_mask])
+            task_raw_first.update(raw_error[task_mask, 0], valid[task_mask, 0])
+            if has_action_normalization:
+                task_norm_full, task_norm_first = normalized_by_task[int(task_index)]
+                task_norm_full.update(normalized_error[task_mask], valid[task_mask])
+                task_norm_first.update(normalized_error[task_mask, 0], valid[task_mask, 0])
+
+        processed_samples += len(batch_task_indices)
+        logging.info("progress: %d/%d chunks", processed_samples, len(selected_indices))
+
+    if latency_model_batch is None:
+        raise RuntimeError("No evaluation samples were loaded")
+    logging.info("Measuring batch-1 model inference latency")
+    latency = _measure_inference_latency(
+        policy,
+        latency_model_batch,
+        rng,
+        warmup_runs=args.latency_warmup,
+        timed_runs=args.latency_repeats,
         num_steps=args.num_steps,
     )
-    jax.block_until_ready(warmup_prediction)
-    for _ in range(args.speed_repeats):
-        rng, online_rng = jax.random.split(rng)
-        start_time = time.perf_counter()
-        prediction = policy._sample_actions(  # noqa: SLF001
-            online_rng,
-            first_observation,
-            num_steps=args.num_steps,
-        )
-        jax.block_until_ready(prediction)
-        online_times.append(time.perf_counter() - start_time)
 
-    online_ms = np.asarray(online_times, dtype=np.float64) * 1000.0
-    task_names = {
-        0: "Grasp the moving cube and place it on the plate.",
-        1: "Identify and pick up the illuminated red light from the rotating turntable, then place it aside.",
-        2: "Pick up the four randomly placed cylinders and insert each one into the matching hole according to its size.",
-        3: "Transfer the test tube from the right rack to the left rack.",
+    raw_metrics = {
+        "units": "denormalized/raw dataset action units (XYZ meters, RPY radians, gripper dataset units)",
+        "overall": _metrics_summary(raw_full, raw_first),
+        "by_task": {
+            str(task_index): {
+                "task": task_names.get(task_index, f"task_{task_index}"),
+                "samples": len(indices_by_task[task_index]),
+                "metrics": _metrics_summary(*raw_by_task[task_index]),
+            }
+            for task_index in sorted(raw_by_task)
+        },
     }
-    result = {
+    result: dict[str, Any] = {
         "config": args.config,
         "checkpoint": str(checkpoint),
         "dataset": args.dataset,
-        "dataset_samples": total_dataset_samples,
-        "start_sample": args.start_sample,
-        "end_sample": end_sample,
+        "dataset_samples": len(raw_dataset),
         "evaluated_samples": processed_samples,
-        "valid_action_steps": overall.count,
+        "samples_per_task": args.samples_per_task,
+        "task_count": len(indices_by_task),
         "action_horizon": config.model.action_horizon,
         "diffusion_steps": args.num_steps,
-        "batch_size": args.batch_size,
-        "metrics_raw_action_units": {
-            "all_horizon": _summary(overall),
-            "first_action": _summary(first_step),
-            "by_task_all_horizon": {
+        "inference_latency_model_only": latency,
+        "sample_selection": {
+            "seed": manifest["seed"],
+            "selection_sha256": manifest["selection_sha256"],
+            "manifest_path": str(args.sample_manifest) if args.sample_manifest is not None else None,
+            "indices_by_task": manifest["indices_by_task"],
+        },
+        "metrics_raw_action_units": raw_metrics,
+    }
+    if has_action_normalization:
+        result["metrics_normalized_model_units"] = {
+            "units": "normalized model action units (reference only)",
+            "overall": _metrics_summary(normalized_full, normalized_first),
+            "by_task": {
                 str(task_index): {
                     "task": task_names.get(task_index, f"task_{task_index}"),
-                    "metrics": _summary(accumulator),
+                    "samples": len(indices_by_task[task_index]),
+                    "metrics": _metrics_summary(*normalized_by_task[task_index]),
                 }
-                for task_index, accumulator in sorted(by_task.items())
+                for task_index in sorted(normalized_by_task)
             },
-        },
-        "metrics_normalized_model_units": {
-            "all_horizon": _summary(overall_normalized),
-            "first_action": _summary(first_step_normalized),
-            "by_task_all_horizon": {
-                str(task_index): _summary(by_task_normalized[task_index])
-                for task_index in sorted(by_task_normalized)
-            },
-        },
-        "timing_model_only": {
-            "batch": _timing_summary(timing, timed_samples),
-            "batch_1_online": {
-                "repeats": len(online_times),
-                "average_ms": float(online_ms.mean()),
-                "median_ms": float(np.median(online_ms)),
-                "p95_ms": float(np.percentile(online_ms, 95)),
-                "inferences_per_second": float(1000.0 / online_ms.mean()),
-            },
-            "note": "Timing includes synchronized JAX sample_actions only; dataset decoding and preprocessing are excluded.",
-        },
-    }
+        }
 
-    output = args.output or pathlib.Path("logs") / "pi05_lift2_df_image_train_eval.json"
+    output = args.output or pathlib.Path("logs") / "lift2_balanced_dataset_eval.json"
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
     print(json.dumps(result, indent=2, ensure_ascii=False))

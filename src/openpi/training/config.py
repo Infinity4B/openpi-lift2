@@ -1856,6 +1856,22 @@ _CONFIGS = [
     # Merged four-task LIFT2 image dataset.
     #
     TrainConfig(
+        name="pi0_lift2_df_image",
+        model=pi0_config.Pi0Config(
+            action_dim=32,
+            action_horizon=30,
+        ),
+        data=LeRobotLift2DataConfig(
+            repo_id="lerobot_lift2_df_image",
+            default_prompt="perform task",
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
+        num_train_steps=100_000,
+        batch_size=32,
+        num_workers=8,
+        ema_decay=None,
+    ),
+    TrainConfig(
         name="pi05_lift2_df_image",
         model=pi0_config.Pi0Config(
             pi05=True,
